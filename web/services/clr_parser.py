@@ -6,20 +6,114 @@ import openpyxl
 from collections import Counter
 
 
+# ---------------------------------------------------------------------------
+# International CLR support
+#
+# Amazon localizes CLRs: the "Template" sheet name and the Row 4 display
+# headers are translated into the marketplace language, and Row 5 field IDs
+# carry the marketplace's id (e.g. parentage_level[marketplace_id=...]#1.value).
+# Row 5 field IDs are ALWAYS English, so we resolve columns from them first and
+# only fall back to the translated Row 4 headers.
+# ---------------------------------------------------------------------------
+
+# Known translations of the "Template" sheet name across CLR languages
+TEMPLATE_SHEET_NAMES = [
+    'Template',           # English
+    'Modello',            # Italian
+    'Vorlage',            # German
+    'Plantilla',          # Spanish
+    'Modèle',             # French
+    'Modelo',             # Portuguese
+    'テンプレート',          # Japanese
+    '模板',                # Chinese
+    'قالب',               # Arabic
+]
+
+# Sheet names we should never treat as the Template sheet during fallback
+DATA_DEFINITIONS_SHEET_NAMES = [
+    'Data Definitions',
+    'Definizioni dati',           # Italian
+    'Datendefinitionen',          # German
+    'Definiciones de datos',      # Spanish
+    'Définitions de données',     # French
+    'Definições de dados',        # Portuguese
+    'データ定義',                   # Japanese
+    '数据定义',                     # Chinese
+    'تعريفات البيانات',             # Arabic
+]
+
+# Map a Row 5 field-ID base (always English) to our logical column key.
+FIELD_ID_TO_COLUMN = {
+    'contribution_sku':              'sku',
+    'product_type':                  'product_type',
+    'item_type_keyword':             'itk',
+    'parentage_level':               'parentage',
+    'child_parent_sku_relationship': 'parent_sku',
+}
+
+
+def field_id_base(field_id):
+    """Extract the base field name from a Row 5 field ID.
+
+    'parentage_level[marketplace_id=APJ6JRA9NG5V4]#1.value' -> 'parentage_level'
+    'contribution_sku#1.value'                              -> 'contribution_sku'
+    '::listing_status'                                      -> '::listing_status'
+    """
+    return field_id.split('[')[0].split('#')[0].split('.')[0]
+
+
+def _sheet_looks_like_template(ws):
+    """True if a sheet looks like the Template sheet, in any language.
+
+    The Template sheet's Row 5 lays out many English field IDs ACROSS columns,
+    so a single row contains several recognized field IDs. The Data Definitions
+    sheet also contains English field names, but only one per row (down the
+    "Field Name" column) — so we require >= 2 recognized field IDs in one row
+    to distinguish the two without relying on translated sheet names."""
+    for i, row in enumerate(ws.iter_rows(values_only=True)):
+        hits = 0
+        for val in row:
+            if val and field_id_base(str(val).strip()) in FIELD_ID_TO_COLUMN:
+                hits += 1
+                if hits >= 2:
+                    return True
+        if i >= 7:
+            break
+    return False
+
+
+def find_template_sheet(wb):
+    """Find the Template sheet regardless of language.
+
+    Tries known name translations first, then falls back to the first sheet
+    whose Row 5 carries recognizable (always-English) field IDs."""
+    for name in TEMPLATE_SHEET_NAMES:
+        if name in wb.sheetnames:
+            return wb[name]
+
+    dd_names = set(n.lower() for n in DATA_DEFINITIONS_SHEET_NAMES)
+    for name in wb.sheetnames:
+        if name.lower() in dd_names:
+            continue
+        if _sheet_looks_like_template(wb[name]):
+            return wb[name]
+
+    raise ValueError(
+        "No Template sheet found (tried known translations and field-ID "
+        f"detection). Available sheets: {', '.join(wb.sheetnames)}"
+    )
+
+
 def parse_clr(filepath):
     """Parse a CLR file and return structured product data."""
     wb = openpyxl.load_workbook(filepath, read_only=True, data_only=True)
 
-    # Find the Template sheet (case-insensitive)
-    sheet_name = None
-    for name in wb.sheetnames:
-        if name.lower() == 'template':
-            sheet_name = name
-            break
-    if not sheet_name:
+    # Find the Template sheet (language-agnostic: translated names + field-ID detection)
+    try:
+        ws = find_template_sheet(wb)
+    except ValueError:
         wb.close()
-        raise ValueError(f"No 'Template' sheet found. Available sheets: {', '.join(wb.sheetnames)}")
-    ws = wb[sheet_name]
+        raise
 
     # Read all rows upfront (required for read_only mode reliability)
     all_rows = []
@@ -40,11 +134,13 @@ def parse_clr(filepath):
     for val in all_rows[4]:
         attr_refs.append(str(val).strip() if val else None)
 
-    # Find key column indices
-    col_map = _find_columns(headers)
+    # Find key column indices.
+    # Resolve from Row 5 field IDs first (always English), then fall back to
+    # the Row 4 display headers (which are translated in international CLRs).
+    col_map = _find_columns(headers, attr_refs)
 
     if 'sku' not in col_map:
-        raise ValueError("Could not find 'SKU' column in CLR headers. Found: " +
+        raise ValueError("Could not find 'SKU' column in CLR. Row 4 headers: " +
                          ', '.join(h for h in headers if h))
 
     # Read product data starting from Row 7+ (index 6+)
@@ -212,11 +308,25 @@ def _slugify(text):
     return text
 
 
-def _find_columns(headers):
-    """Find indices of key columns by header name."""
-    col_map = {}
-    header_lower = [(h.lower() if h else '') for h in headers]
+def _find_columns(headers, attr_refs=None):
+    """Find indices of key columns.
 
+    Resolves from Row 5 field IDs first (always English, e.g.
+    'item_type_keyword[marketplace_id=...]#1.value'), then falls back to Row 4
+    display header names (which are translated in international CLRs)."""
+    col_map = {}
+
+    # 1. Resolve from Row 5 field IDs (language-independent)
+    if attr_refs:
+        for i, ref in enumerate(attr_refs):
+            if not ref:
+                continue
+            key = FIELD_ID_TO_COLUMN.get(field_id_base(ref))
+            if key and key not in col_map:
+                col_map[key] = i
+
+    # 2. Fall back to Row 4 display headers for anything still missing
+    header_lower = [(h.lower() if h else '') for h in headers]
     mappings = {
         'sku': ['sku'],
         'product_type': ['product type'],
@@ -224,8 +334,9 @@ def _find_columns(headers):
         'parentage': ['parentage level', 'parentage'],
         'parent_sku': ['parent sku'],
     }
-
     for key, names in mappings.items():
+        if key in col_map:
+            continue
         for i, h in enumerate(header_lower):
             if h in names:
                 col_map[key] = i

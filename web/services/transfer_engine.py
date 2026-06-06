@@ -9,18 +9,23 @@ import json
 import urllib.parse
 import openpyxl
 from collections import defaultdict, Counter
-from web.services.clr_parser import parse_clr
+from web.services.clr_parser import parse_clr, find_template_sheet, field_id_base
 
 
 def parse_template_itks(filepath):
     """Parse a template file and extract its valid ITK aliases."""
     wb = openpyxl.load_workbook(filepath, read_only=True, data_only=True)
-    ws = wb['Template']
+    ws = find_template_sheet(wb)
 
-    # Read headers from Row 4
+    # Read headers from Row 4 (display names, may be translated)
     headers = []
     for cell in ws[4]:
         headers.append(str(cell.value).strip() if cell.value else None)
+
+    # Read field IDs from Row 5 (always English) for language-agnostic mapping
+    field_ids = []
+    for cell in ws[5]:
+        field_ids.append(str(cell.value).strip() if cell.value else None)
 
     # Extract settings from Row 1
     settings_cells = []
@@ -87,6 +92,7 @@ def parse_template_itks(filepath):
         'filename': basename,
         'product_type': product_type,
         'headers': headers,
+        'field_ids': field_ids,          # Row 5 field IDs (always English)
         'aliases': aliases,              # {display_key: slug}
         'slugs': alias_slugs,            # specific slugs from aliases
         'base_slugs': base_slugs,        # derived from filename
@@ -394,19 +400,17 @@ def _transfer_to_template(clr_data, tmpl, parent_map, child_families, all_by_sku
 def _write_template(clr_data, tmpl, ordered_rows):
     """Write product data into the template file."""
     wb = openpyxl.load_workbook(tmpl['filepath'], keep_vba=True)
-    ws = wb['Template']
+    ws = find_template_sheet(wb)
 
-    # Build column mapping
-    mapping = _build_ordinal_mapping(clr_data['headers'], tmpl['headers'])
+    # Build column mapping (Row 5 field IDs first, Row 4 headers as fallback)
+    mapping = _build_ordinal_mapping(
+        clr_data['headers'], tmpl['headers'],
+        clr_data.get('attr_refs'), tmpl.get('field_ids'),
+    )
 
-    # Find key columns in template
-    tmpl_pt_idx = None
-    tmpl_itk_idx = None
-    for i, h in enumerate(tmpl['headers']):
-        if h and h.lower() == 'product type':
-            tmpl_pt_idx = i
-        if h and h.lower() == 'item type keyword':
-            tmpl_itk_idx = i
+    # Find key columns in template (resolve via Row 5 field IDs, then Row 4)
+    tmpl_pt_idx = _find_template_col(tmpl, 'product_type', 'product type')
+    tmpl_itk_idx = _find_template_col(tmpl, 'item_type_keyword', 'item type keyword')
 
     # Clear existing data from Row 5 onward
     max_row = ws.max_row
@@ -463,21 +467,77 @@ def _write_template(clr_data, tmpl, ordered_rows):
     return output_path
 
 
-def _build_ordinal_mapping(clr_headers, template_headers):
-    """Map CLR column indices to template column indices by header name with ordinal matching."""
+def _find_template_col(tmpl, field_base, header_name):
+    """Return the template column index for a logical field.
+
+    Resolves via the Row 5 field-ID base (always English) first, then falls
+    back to the Row 4 display header name."""
+    field_ids = tmpl.get('field_ids') or []
+    for i, ref in enumerate(field_ids):
+        if ref and field_id_base(ref) == field_base:
+            return i
+    for i, h in enumerate(tmpl['headers']):
+        if h and h.lower() == header_name:
+            return i
+    return None
+
+
+def _normalize_field_id(field_id):
+    """Normalize a Row 5 field ID for cross-marketplace column matching.
+
+    Strips locale-specific bracket groups ([marketplace_id=...], [language_tag=...])
+    but KEEPS the '#N.subfield' structure so distinct sub-attributes stay distinct:
+
+      'item_length_width_height[marketplace_id=ATVPDKIKX0DER]#1.width.value'
+        -> 'item_length_width_height#1.width.value'
+      'item_name[marketplace_id=A1PA6795UKMFR7][language_tag=de_DE]#1.value'
+        -> 'item_name#1.value'   (matches the en_US template's 'item_name#1.value')
+    """
+    return re.sub(r'\[[^\]]*\]', '', field_id)
+
+
+def _build_ordinal_mapping(clr_headers, template_headers,
+                           clr_field_ids=None, template_field_ids=None):
+    """Map CLR column indices to template column indices with ordinal matching.
+
+    International CLRs have translated Row 4 headers, so matching on the
+    header text alone fails. We match on normalized Row 5 field IDs first
+    (always English, with marketplace/language brackets stripped), then fall
+    back to Row 4 header names for any CLR column the field IDs didn't resolve.
+    """
+    mapping = {}  # clr_col_index -> template_col_index
+
+    # 1. Match on normalized Row 5 field IDs (language-independent)
+    if clr_field_ids and template_field_ids:
+        tmpl_fid_occ = defaultdict(list)
+        for i, ref in enumerate(template_field_ids):
+            if ref:
+                tmpl_fid_occ[_normalize_field_id(ref)].append(i)
+
+        clr_fid_count = defaultdict(int)
+        for clr_idx, ref in enumerate(clr_field_ids):
+            if not ref:
+                continue
+            key = _normalize_field_id(ref)
+            occurrence = clr_fid_count[key]
+            clr_fid_count[key] += 1
+            if occurrence < len(tmpl_fid_occ.get(key, [])):
+                mapping[clr_idx] = tmpl_fid_occ[key][occurrence]
+
+    # 2. Fall back to Row 4 header names for any unmapped CLR columns
     tmpl_occurrences = defaultdict(list)
     for i, h in enumerate(template_headers):
         if h is not None:
             tmpl_occurrences[h].append(i)
 
     clr_header_count = defaultdict(int)
-    mapping = {}  # clr_col_index -> template_col_index
-
     for clr_idx, h in enumerate(clr_headers):
         if h is None:
             continue
         occurrence = clr_header_count[h]
         clr_header_count[h] += 1
+        if clr_idx in mapping:
+            continue
         if h in tmpl_occurrences and occurrence < len(tmpl_occurrences[h]):
             mapping[clr_idx] = tmpl_occurrences[h][occurrence]
 
